@@ -2,24 +2,30 @@ package main
 
 import (
 	"context"
+	"errors"
 	"net/http"
-	"strings"
+	"os"
+	"os/signal"
+	"syscall"
+	"time"
 
 	"github.com/rossbrandon/minimovie-api/config"
 	"github.com/rossbrandon/minimovie-api/internal/achievements"
-	"github.com/rossbrandon/minimovie-api/internal/age"
 	"github.com/rossbrandon/minimovie-api/internal/api"
 	"github.com/rossbrandon/minimovie-api/internal/api/handlers"
 	"github.com/rossbrandon/minimovie-api/internal/augur"
 	"github.com/rossbrandon/minimovie-api/internal/auth"
+	"github.com/rossbrandon/minimovie-api/internal/background"
+	"github.com/rossbrandon/minimovie-api/internal/catalog"
 	"github.com/rossbrandon/minimovie-api/internal/httputil"
 	"github.com/rossbrandon/minimovie-api/internal/metrics"
-	"github.com/rossbrandon/minimovie-api/internal/series"
 	"github.com/rossbrandon/minimovie-api/internal/store"
 	"github.com/rossbrandon/minimovie-api/internal/tmdb"
 	"github.com/rs/zerolog"
 	"github.com/rs/zerolog/log"
 )
+
+var _ handlers.Catalog = (*catalog.Service)(nil)
 
 func main() {
 	// Load config
@@ -34,7 +40,9 @@ func main() {
 		zerolog.SetGlobalLevel(level)
 	}
 
-	validateConfig(cfg)
+	if err := cfg.ValidateAPI(); err != nil {
+		log.Fatal().Err(err).Msg("Invalid config")
+	}
 
 	log.Info().Msg("Starting MiniMovie API")
 
@@ -60,10 +68,8 @@ func main() {
 	}
 	defer pool.Close()
 
-	if metrics.M != nil {
-		if err := metrics.M.RegisterDbPoolGauges(pool); err != nil {
-			log.Warn().Err(err).Msg("Failed to register db pool gauges")
-		}
+	if err := metrics.M.RegisterDbPoolGauges(pool); err != nil {
+		log.Warn().Err(err).Msg("Failed to register db pool gauges")
 	}
 
 	// Initialize stores
@@ -76,42 +82,34 @@ func main() {
 	watchEventStore := store.NewWatchEventStore(pool)
 	achievementStore := store.NewAchievementStore(pool)
 	statsStore := store.NewStatsStore(pool)
-	seriesMetadataStore := store.NewSeriesMetadataStore(pool)
 
-	seasonCastCache, err := store.NewSeasonCastBigCacheAdapter(ctx)
-	if err != nil {
-		log.Fatal().Err(err).Msg("Failed to create season cast BigCache")
-	}
-	seasonCastStore := store.NewSeasonCastPostgresStore(pool)
-	seasonCastTiered := store.NewSeasonCastTieredCache(seasonCastCache, seasonCastStore)
-
-	// Initialize TMDB client and resolver
+	// Initialize TMDB client and the catalog it feeds
 	tmdbClient := tmdb.NewClient(tmdb.Config{
 		BaseURL:     cfg.TmdbBaseUrl,
 		Timeout:     cfg.TmdbTimeout,
 		AccessToken: cfg.TmdbAccessToken,
+		RateLimit:   cfg.TmdbRateLimit,
 	})
-	tmdbResolver := tmdb.NewMetadataResolver(tmdbClient)
-
-	seriesService, err := series.New(ctx, seriesMetadataStore, tmdbClient)
-	if err != nil {
-		log.Fatal().Err(err).Msg("Failed to create series cache service")
-	}
-
-	// Initialize data enrichments
-	ageResolver, err := age.New(ctx, personStore, tmdbClient, age.Config{
-		MaxFetchPerRequest: cfg.MaxTmdbFetchPerRequest,
+	var bg background.Group
+	svc := catalog.New(catalog.Deps{
+		Pool:                         pool,
+		Movies:                       store.NewMovieStore(pool),
+		Series:                       store.NewSeriesStore(pool),
+		Seasons:                      store.NewSeasonStore(pool),
+		Episodes:                     store.NewEpisodeStore(pool),
+		People:                       personStore,
+		Collections:                  store.NewCollectionStore(pool),
+		TMDB:                         tmdbClient,
+		BG:                           &bg,
+		MaxFetchPerRequest:           cfg.MaxTmdbFetchPerRequest,
+		MaxBackgroundFetchPerRequest: cfg.MaxBackgroundFetchPerRequest,
 	})
-	if err != nil {
-		log.Fatal().Err(err).Msg("Failed to create age resolver")
-	}
+	svc.Start()
 
 	// Initialize interesting info enrichment
-	interestingInfoStore := store.NewInterestingInfoStore(pool)
-
 	var augurResolver *augur.Resolver
 	if cfg.AnthropicApiKey != "" {
-		augurResolver = augur.New(interestingInfoStore, augur.Config{
+		augurResolver = augur.New(personStore, &bg, augur.Config{
 			ApiKey:        cfg.AnthropicApiKey,
 			Model:         cfg.AugurModel,
 			MaxTokens:     cfg.AugurMaxTokens,
@@ -144,65 +142,63 @@ func main() {
 
 	// Initialize achievement worker
 	achievementWorker := achievements.NewWorker(achievementStore, watchlistStore, watchEventStore, 8)
-	defer achievementWorker.Stop()
 
 	// Initialize API server
 	httputil.DefaultCacheMaxAge = cfg.CacheMaxAge
 	h := handlers.NewHandlers(handlers.HandlerDeps{
-		Cfg:                 cfg,
-		TmdbClient:          tmdbClient,
-		TmdbResolver:        tmdbResolver,
-		AgeResolver:         ageResolver,
-		SeasonCastCache:     seasonCastTiered,
-		SeriesService:       seriesService,
-		AugurResolver:       augurResolver,
-		Providers:           oidcProviders,
-		UserStore:           userStore,
-		SessionStore:        sessionStore,
-		AuthCodeStore:       authCodeStore,
-		NotificationStore:   notificationStore,
-		WatchlistStore:      watchlistStore,
-		WatchEventStore:     watchEventStore,
-		AchievementStore:    achievementStore,
-		StatsStore:          statsStore,
-		SeriesMetadataStore: seriesMetadataStore,
-		AchievementWorker:   achievementWorker,
+		Cfg:               cfg,
+		TmdbClient:        tmdbClient,
+		Catalog:           svc,
+		BG:                &bg,
+		AugurResolver:     augurResolver,
+		Providers:         oidcProviders,
+		UserStore:         userStore,
+		SessionStore:      sessionStore,
+		AuthCodeStore:     authCodeStore,
+		NotificationStore: notificationStore,
+		WatchlistStore:    watchlistStore,
+		WatchEventStore:   watchEventStore,
+		AchievementStore:  achievementStore,
+		StatsStore:        statsStore,
+		AchievementWorker: achievementWorker,
 	})
 
-	r := api.NewRouter(h, cfg, sessionStore)
-	log.Info().Msg("Server is listening on port " + cfg.Port)
-	if err := http.ListenAndServe(":"+cfg.Port, r); err != nil {
-		log.Fatal().Err(err).Msg("Failed to start server")
+	srv := &http.Server{
+		Addr:              ":" + cfg.Port,
+		Handler:           api.NewRouter(h, cfg, sessionStore),
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       10 * time.Second,
+		IdleTimeout:       60 * time.Second,
 	}
+	serve(srv, &bg, func() {
+		achievementWorker.Stop()
+		svc.Stop()
+	})
 }
 
-func validateConfig(cfg *config.Config) {
-	if cfg.MiniMovieUiSecret == "" {
-		log.Fatal().Msg("MINI_MOVIE_UI_SECRET must be set")
-	}
-	if len(cfg.SessionSecret) < 32 {
-		log.Fatal().Msg("SESSION_SECRET must be set and at least 32 bytes")
-	}
-	if len(cfg.TokenEncryptionKey) != 32 {
-		log.Fatal().Msg("TOKEN_ENCRYPTION_KEY must be set and exactly 32 bytes")
-	}
-	if cfg.GoogleClientID == "" && cfg.AppleClientID == "" {
-		log.Fatal().Msg("At least one OAuth provider (GOOGLE_CLIENT_ID or APPLE_CLIENT_ID) must be configured")
-	}
-	if cfg.AuthBaseURL == "" {
-		log.Fatal().Str("auth_base_url", cfg.AuthBaseURL).Msg("AUTH_BASE_URL must be set")
-	}
-	if cfg.AuthUIBaseURL == "" {
-		log.Fatal().Str("auth_ui_base_url", cfg.AuthUIBaseURL).Msg("AUTH_UI_BASE_URL must be set")
+func serve(srv *http.Server, bg *background.Group, stopWorkers func()) {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	failed := make(chan error, 1)
+	go func() {
+		log.Info().Msg("Server is listening on " + srv.Addr)
+		failed <- srv.ListenAndServe()
+	}()
+	select {
+	case err := <-failed:
+		log.Fatal().Err(err).Msg("Failed to start server")
+	case <-ctx.Done():
 	}
 
-	// Production validations
-	if cfg.IsProduction {
-		if !strings.HasPrefix(cfg.AuthBaseURL, "https://") {
-			log.Fatal().Str("auth_base_url", cfg.AuthBaseURL).Msg("AUTH_BASE_URL must use HTTPS in production")
-		}
-		if !strings.HasPrefix(cfg.AuthUIBaseURL, "https://") {
-			log.Fatal().Str("auth_ui_base_url", cfg.AuthUIBaseURL).Msg("AUTH_UI_BASE_URL must use HTTPS in production")
-		}
+	log.Info().Msg("Shutting down")
+	drain, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	if err := srv.Shutdown(drain); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		log.Warn().Err(err).Msg("server shutdown did not finish cleanly")
 	}
+	if err := bg.Wait(drain); err != nil {
+		log.Warn().Err(err).Msg("background work was still running at shutdown")
+	}
+	stopWorkers()
 }

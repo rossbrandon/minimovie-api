@@ -9,9 +9,9 @@ import (
 	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"github.com/rossbrandon/minimovie-api/internal/catalog"
 	"github.com/rossbrandon/minimovie-api/internal/httputil"
 	"github.com/rossbrandon/minimovie-api/internal/metrics"
-	"github.com/rossbrandon/minimovie-api/internal/tmdb"
 	"github.com/rs/zerolog/log"
 )
 
@@ -74,7 +74,7 @@ func (h *Handlers) AddToWatchlist(w http.ResponseWriter, r *http.Request) {
 
 	meta, err := h.resolveMedia(r.Context(), req.MediaType, req.MediaID)
 	if err != nil {
-		if errors.Is(err, tmdb.ErrNotFound) {
+		if errors.Is(err, catalog.ErrNotFound) {
 			httputil.Error(w, http.StatusNotFound, "media not found on TMDB")
 			return
 		}
@@ -83,7 +83,15 @@ func (h *Handlers) AddToWatchlist(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	item, err := h.watchlistStore.Create(r.Context(), uuid.New().String(), user.ID, req.MediaType, req.MediaID, req.Status, meta)
+	item, err := h.watchlistStore.Create(
+		r.Context(),
+		uuid.New().String(),
+		user.ID,
+		req.MediaType,
+		req.MediaID,
+		req.Status,
+		meta.Title,
+	)
 	if err != nil {
 		if isUniqueViolation(err) {
 			httputil.Error(w, http.StatusConflict, "item already in watchlist")
@@ -98,9 +106,7 @@ func (h *Handlers) AddToWatchlist(w http.ResponseWriter, r *http.Request) {
 		h.achievementWorker.Enqueue(user.ID)
 	}
 
-	if metrics.M != nil {
-		metrics.M.RecordWatchlistOperation(r.Context(), "add", req.MediaType)
-	}
+	metrics.M.RecordWatchlistOperation(r.Context(), "add", req.MediaType)
 
 	httputil.JSON(w, http.StatusCreated, item, 0)
 }
@@ -141,9 +147,7 @@ func (h *Handlers) UpdateWatchlistStatus(w http.ResponseWriter, r *http.Request)
 		h.achievementWorker.Enqueue(user.ID)
 	}
 
-	if metrics.M != nil {
-		metrics.M.RecordWatchlistOperation(r.Context(), "update_status", item.MediaType)
-	}
+	metrics.M.RecordWatchlistOperation(r.Context(), "update_status", item.MediaType)
 
 	httputil.JSON(w, http.StatusOK, item, 0)
 }
@@ -166,9 +170,7 @@ func (h *Handlers) RemoveFromWatchlist(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if metrics.M != nil {
-		metrics.M.RecordWatchlistOperation(r.Context(), "remove", "any")
-	}
+	metrics.M.RecordWatchlistOperation(r.Context(), "remove", "any")
 
 	w.WriteHeader(http.StatusNoContent)
 }

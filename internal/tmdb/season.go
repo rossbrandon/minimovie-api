@@ -22,35 +22,21 @@ type SeasonDetails struct {
 }
 
 type Episode struct {
-	ID            int     `json:"id"`
-	Name          string  `json:"name"`
-	Overview      string  `json:"overview"`
-	EpisodeNumber int     `json:"episode_number"`
-	SeasonNumber  int     `json:"season_number"`
-	AirDate       string  `json:"air_date"`
-	Runtime       int     `json:"runtime"`
-	StillPath     string  `json:"still_path"`
-	VoteAverage   float64 `json:"vote_average"`
-}
-
-func (c *Client) GetSeasonAggregateCredits(ctx context.Context, seriesID, seasonNumber int) (*AggregateCredits, error) {
-	path := fmt.Sprintf("/tv/%d/season/%d/aggregate_credits", seriesID, seasonNumber)
-
-	body, err := c.get(ctx, path)
-	if err != nil {
-		return nil, err
-	}
-
-	var credits AggregateCredits
-	if err := json.Unmarshal(body, &credits); err != nil {
-		return nil, fmt.Errorf("failed to parse season aggregate credits: %w", err)
-	}
-
-	return &credits, nil
+	ID            int          `json:"id"`
+	Name          string       `json:"name"`
+	Overview      string       `json:"overview"`
+	EpisodeNumber int          `json:"episode_number"`
+	SeasonNumber  int          `json:"season_number"`
+	AirDate       string       `json:"air_date"`
+	Runtime       int          `json:"runtime"`
+	StillPath     string       `json:"still_path"`
+	VoteAverage   float64      `json:"vote_average"`
+	Crew          []CrewMember `json:"crew"`
+	GuestStars    []CastMember `json:"guest_stars"`
 }
 
 func (c *Client) GetSeason(ctx context.Context, seriesID, seasonNumber int) (*SeasonDetails, error) {
-	log.Info().Int("series_id", seriesID).Int("season", seasonNumber).Msg("Getting season from TMDB")
+	log.Debug().Int("series_id", seriesID).Int("season", seasonNumber).Msg("Getting season from TMDB")
 	extras := "watch/providers,aggregate_credits"
 	path := fmt.Sprintf("/tv/%d/season/%d?append_to_response=%s", seriesID, seasonNumber, extras)
 
