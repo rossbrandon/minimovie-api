@@ -39,6 +39,7 @@ tmp/
 
 # Binaries
 bin/
+dist/
 
 # Catalog seed: export files, logs, state, dumps
 local-development/exports/

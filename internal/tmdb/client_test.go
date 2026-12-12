@@ -151,13 +151,15 @@ func TestGetChanges_HalvesWindowsWithTooManyPages(t *testing.T) {
 	}, served, "the 14-day window is halved until each piece fits in the feed's pages")
 }
 
-func TestGetChanges_OneDayWithTooManyPagesIsAnError(t *testing.T) {
-	client, _ := newTestClient(t, func(w http.ResponseWriter, _ *http.Request) {
-		_, _ = fmt.Fprint(w, `{"results":[],"page":1,"total_pages":501}`)
+func TestGetChanges_OneDayWithTooManyPagesReadsWhatTheFeedServes(t *testing.T) {
+	client, calls := newTestClient(t, func(w http.ResponseWriter, r *http.Request) {
+		_, _ = fmt.Fprintf(w, `{"results":[{"id":%s}],"page":1,"total_pages":501}`, r.URL.Query().Get("page"))
 	}, 0)
 
-	_, err := client.GetChanges(context.Background(), MediaTypePerson, "2026-01-01", "2026-01-01")
-	require.ErrorContains(t, err, "the feed serves 500")
+	ids, err := client.GetChanges(context.Background(), MediaTypePerson, "2026-01-01", "2026-01-01")
+	require.NoError(t, err)
+	assert.Len(t, ids, maxChangesPages)
+	assert.Equal(t, int32(maxChangesPages), calls.Load(), "page 501 is never requested")
 }
 
 func TestGet_DoesNotRetryNotFound(t *testing.T) {

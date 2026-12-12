@@ -26,7 +26,9 @@ type changesResponse struct {
 
 // GetChanges returns the ids of a media type that changed between startDate and endDate (YYYY-MM-DD, inclusive).
 // Ranges wider than the feed's window are walked in consecutive windows, a window with more changes
-// than the feed pages is halved until it fits, and ids are deduplicated.
+// than the feed pages is halved until it fits, and ids are deduplicated. A single day that still does
+// not fit is read as far as the feed serves: the ids past that are lost and logged, since failing
+// would block every later window behind a day that can never be read.
 func (c *Client) GetChanges(ctx context.Context, mediaType MediaType, startDate, endDate string) ([]int, error) {
 	start, err := time.Parse(time.DateOnly, startDate)
 	if err != nil {
@@ -70,10 +72,7 @@ func (c *Client) changesBetween(ctx context.Context, mediaType MediaType, from, 
 		if err := json.Unmarshal(body, &res); err != nil {
 			return nil, fmt.Errorf("parse %s changes: %w", mediaType, err)
 		}
-		if page == 1 && res.TotalPages > maxChangesPages {
-			if from.Equal(to) {
-				return nil, fmt.Errorf("%s changes on %s: %d pages, the feed serves %d", mediaType, fromDate, res.TotalPages, maxChangesPages)
-			}
+		if page == 1 && res.TotalPages > maxChangesPages && !from.Equal(to) {
 			mid := from.AddDate(0, 0, int(to.Sub(from).Hours()/24)/2)
 			first, err := c.changesBetween(ctx, mediaType, from, mid)
 			if err != nil {
@@ -88,7 +87,11 @@ func (c *Client) changesBetween(ctx context.Context, mediaType MediaType, from, 
 		for _, r := range res.Results {
 			ids = append(ids, r.ID)
 		}
-		if page >= res.TotalPages {
+		if page >= min(res.TotalPages, maxChangesPages) {
+			if res.TotalPages > maxChangesPages {
+				log.Warn().Str("media_type", string(mediaType)).Str("date", fromDate).Int("total_pages", res.TotalPages).
+					Int("pages_read", page).Msg("one day of changes exceeds the feed's pages, the rest are skipped")
+			}
 			log.Debug().Str("media_type", string(mediaType)).Str("from", fromDate).Str("to", toDate).Int("pages", page).
 				Int("ids", len(ids)).Msg("changes window read")
 			return ids, nil
