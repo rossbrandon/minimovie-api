@@ -42,6 +42,13 @@ type Metrics struct {
 
 	BgPersistOutcomeTotal metric.Int64Counter
 
+	// Gauges, not counters: the sync job is gone minutes after it reports, and a counter that appears
+	// once and stops has no rate.
+	SyncLastSuccess metric.Int64Gauge
+	SyncDuration    metric.Float64Gauge
+	SyncRows        metric.Int64Gauge
+	CatalogRows     metric.Int64Gauge
+
 	DbPoolAcquiredConns        metric.Int64ObservableGauge
 	DbPoolIdleConns            metric.Int64ObservableGauge
 	DbPoolMaxConns             metric.Int64ObservableGauge
@@ -229,6 +236,38 @@ func initMetrics(meter metric.Meter) (*Metrics, error) {
 		return nil, err
 	}
 
+	m.SyncLastSuccess, err = meter.Int64Gauge("sync_last_success_timestamp_seconds",
+		metric.WithDescription("Unix time a step of the daily job last succeeded, by step and entity"),
+		metric.WithUnit("s"),
+	)
+	if err != nil {
+		return nil, err
+	}
+
+	m.SyncDuration, err = meter.Float64Gauge("sync_duration_seconds",
+		metric.WithDescription("Duration of the last daily job run in seconds"),
+		metric.WithUnit("s"),
+	)
+	if err != nil {
+		return nil, err
+	}
+
+	m.SyncRows, err = meter.Int64Gauge("sync_rows",
+		metric.WithDescription("Rows handled by the last daily job run, by step, entity, and outcome"),
+		metric.WithUnit("{row}"),
+	)
+	if err != nil {
+		return nil, err
+	}
+
+	m.CatalogRows, err = meter.Int64Gauge("catalog_rows",
+		metric.WithDescription("Catalog rows at the end of the last daily job run, by table and state"),
+		metric.WithUnit("{row}"),
+	)
+	if err != nil {
+		return nil, err
+	}
+
 	m.DbPoolAcquiredConns, err = meter.Int64ObservableGauge("db_pool_acquired_conns",
 		metric.WithDescription("Number of pgxpool connections currently acquired"),
 		metric.WithUnit("{connection}"),
@@ -408,6 +447,32 @@ func (m *Metrics) RecordBgPersist(ctx context.Context, task, outcome string) {
 	m.BgPersistOutcomeTotal.Add(ctx, 1, metric.WithAttributes(
 		attribute.String("task", task),
 		attribute.String("outcome", outcome),
+	))
+}
+
+func (m *Metrics) RecordSyncSuccess(ctx context.Context, step, entity string) {
+	m.SyncLastSuccess.Record(ctx, time.Now().Unix(), metric.WithAttributes(
+		attribute.String("step", step),
+		attribute.String("entity", entity),
+	))
+}
+
+func (m *Metrics) RecordSyncDuration(ctx context.Context, duration time.Duration) {
+	m.SyncDuration.Record(ctx, duration.Seconds())
+}
+
+func (m *Metrics) RecordSyncRows(ctx context.Context, step, entity, outcome string, count int64) {
+	m.SyncRows.Record(ctx, count, metric.WithAttributes(
+		attribute.String("step", step),
+		attribute.String("entity", entity),
+		attribute.String("outcome", outcome),
+	))
+}
+
+func (m *Metrics) RecordCatalogRows(ctx context.Context, table, state string, count int) {
+	m.CatalogRows.Record(ctx, int64(count), metric.WithAttributes(
+		attribute.String("table", table),
+		attribute.String("state", state),
 	))
 }
 

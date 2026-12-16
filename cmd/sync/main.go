@@ -9,10 +9,24 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/rossbrandon/minimovie-api/config"
 	"github.com/rossbrandon/minimovie-api/internal/catalog"
+	"github.com/rossbrandon/minimovie-api/internal/metrics"
 	"github.com/rossbrandon/minimovie-api/internal/store"
 	"github.com/rossbrandon/minimovie-api/internal/tmdb"
 	"github.com/rs/zerolog"
 	"github.com/rs/zerolog/log"
+)
+
+const (
+	stepChanges = "changes"
+	stepRefresh = "refresh"
+	stepHydrate = "hydrate"
+	stepPurge   = "purge"
+	stepStats   = "stats"
+
+	// allEntities labels a step that succeeds or fails as a whole.
+	allEntities = "all"
+
+	metricsFlushTimeout = 10 * time.Second
 )
 
 var entities = []catalog.Entity{catalog.EntityMovie, catalog.EntitySeries, catalog.EntityPerson}
@@ -33,8 +47,18 @@ func main() {
 	if err != nil {
 		log.Fatal().Err(err).Msg("Failed to load config")
 	}
+	if level, err := zerolog.ParseLevel(cfg.LogLevel); err == nil {
+		zerolog.SetGlobalLevel(level)
+	}
 
 	ctx := context.Background()
+	start := time.Now()
+
+	metricsShutdown, err := metrics.Init(ctx, metrics.Config{Enabled: cfg.OTelEnabled})
+	if err != nil {
+		log.Warn().Err(err).Msg("Failed to initialize metrics, continuing without")
+		metricsShutdown = func(context.Context) error { return nil }
+	}
 
 	pool, err := store.NewPool(ctx, cfg.DatabaseURL, store.PoolConfig{
 		MaxConns: cfg.DbMaxConns,
@@ -54,12 +78,24 @@ func main() {
 	j.purge(ctx)
 	j.logStats(ctx)
 
+	metrics.M.RecordSyncDuration(ctx, time.Since(start))
+	flushMetrics(ctx, metricsShutdown)
+
 	if j.failed {
 		log.Error().Msg("Sync job completed with errors")
 		pool.Close()
 		os.Exit(1)
 	}
 	log.Info().Msg("Sync job completed successfully")
+}
+
+// flushMetrics sends the run's last readings; the process exits before the next periodic export.
+func flushMetrics(ctx context.Context, shutdown func(context.Context) error) {
+	ctx, cancel := context.WithTimeout(ctx, metricsFlushTimeout)
+	defer cancel()
+	if err := shutdown(ctx); err != nil {
+		log.Warn().Err(err).Msg("could not send the final metrics")
+	}
 }
 
 func newJob(pool *pgxpool.Pool, cfg *config.Config) *job {
@@ -125,38 +161,50 @@ func (j *job) syncChanges(ctx context.Context, entity catalog.Entity, start, end
 	}
 	log.Info().Str("entity", entity.String()).Str("start", start).Str("end", end).
 		Int("changed", changed).Int64("flagged", marked).Msg("changes flagged")
+	metrics.M.RecordSyncRows(ctx, stepChanges, entity.String(), "changed", int64(changed))
+	metrics.M.RecordSyncRows(ctx, stepChanges, entity.String(), "flagged", marked)
+	metrics.M.RecordSyncSuccess(ctx, stepChanges, entity.String())
 }
 
 // refresh refetches every row the changes feed flagged and every row nearing the six-month cap.
 func (j *job) refresh(ctx context.Context) {
 	for _, entity := range entities {
-		j.hydrate(ctx, catalog.HydrateOptions{
+		_, err := j.hydrate(ctx, stepRefresh, catalog.HydrateOptions{
 			Entity:  entity,
 			Classes: []store.WorkClass{store.WorkStale, store.WorkExpiring},
 		})
+		if err == nil {
+			metrics.M.RecordSyncSuccess(ctx, stepRefresh, entity.String())
+		}
 	}
 }
 
-// hydrateNew spends the budget on the most popular skeletons, table by table.
+// hydrateNew spends the budget on the most popular skeletons, table by table. It reports success once
+// for the step: a table the budget never reached has not failed.
 func (j *job) hydrateNew(ctx context.Context, budget int) {
 	remaining := budget
+	ok := true
 	for _, entity := range entities {
 		if remaining <= 0 {
-			return
+			break
 		}
-		stats := j.hydrate(ctx, catalog.HydrateOptions{
+		stats, err := j.hydrate(ctx, stepHydrate, catalog.HydrateOptions{
 			Entity:        entity,
 			Budget:        remaining,
 			Classes:       []store.WorkClass{store.WorkUnhydrated},
 			MinPopularity: store.MinHydratePopularity,
 		})
 		remaining -= stats.Attempted
+		ok = ok && err == nil
+	}
+	if ok {
+		metrics.M.RecordSyncSuccess(ctx, stepHydrate, allEntities)
 	}
 }
 
 // hydrate runs one hydration and logs its summary; a run that trips the failure streak is an error
 // for the job but does not stop the steps after it.
-func (j *job) hydrate(ctx context.Context, opts catalog.HydrateOptions) catalog.HydrateStats {
+func (j *job) hydrate(ctx context.Context, step string, opts catalog.HydrateOptions) (catalog.HydrateStats, error) {
 	opts.OnRow = func(r catalog.RowResult) {
 		if r.Outcome == catalog.OutcomeFailed {
 			log.Warn().Err(r.Err).Str("entity", opts.Entity.String()).Int("source_id", r.SourceID).Msg("row failed")
@@ -169,18 +217,27 @@ func (j *job) hydrate(ctx context.Context, opts catalog.HydrateOptions) catalog.
 	log.Info().Str("entity", opts.Entity.String()).Int("attempted", stats.Attempted).Int("ok", stats.OK).
 		Int("gone", stats.Gone).Int("failed", stats.Failed).Int("people_fetched", stats.PeopleFetched).
 		Msg("hydration finished")
-	return stats
+	entity := opts.Entity.String()
+	metrics.M.RecordSyncRows(ctx, step, entity, "ok", int64(stats.OK))
+	metrics.M.RecordSyncRows(ctx, step, entity, "gone", int64(stats.Gone))
+	metrics.M.RecordSyncRows(ctx, step, entity, "failed", int64(stats.Failed))
+	return stats, err
 }
 
 func (j *job) purge(ctx context.Context) {
+	ok := true
 	for _, table := range j.purgeable {
 		count, err := table.DeleteExpired(ctx)
 		if err != nil {
 			log.Error().Err(err).Str("table", table.TableName()).Msg("purge failed")
 			j.failed = true
+			ok = false
 			continue
 		}
 		log.Info().Str("table", table.TableName()).Int64("rows_purged", count).Msg("purged expired rows")
+	}
+	if ok {
+		metrics.M.RecordSyncSuccess(ctx, stepPurge, allEntities)
 	}
 }
 
@@ -194,7 +251,12 @@ func (j *job) logStats(ctx context.Context) {
 	for _, st := range all {
 		log.Info().Str("table", st.Table).Int("rows", st.Rows).Int("hydrated", st.Hydrated).
 			Int("stale", st.Stale).Int("expiring", st.Expiring).Int("oldest_days", st.OldestDays).Msg("table stats")
+		metrics.M.RecordCatalogRows(ctx, st.Table, "total", st.Rows)
+		metrics.M.RecordCatalogRows(ctx, st.Table, "hydrated", st.Hydrated)
+		metrics.M.RecordCatalogRows(ctx, st.Table, "stale", st.Stale)
+		metrics.M.RecordCatalogRows(ctx, st.Table, "expiring", st.Expiring)
 	}
+	metrics.M.RecordSyncSuccess(ctx, stepStats, allEntities)
 }
 
 func (j *job) fail(err error, entity catalog.Entity, msg string) {

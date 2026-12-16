@@ -19,6 +19,7 @@ var tokenAuth *jwtauth.JWTAuth
 var allowedUIOrigins = []string{
 	"https://minimovie.info",
 	"https://www.minimovie.info",
+	"https://next.minimovie.info", // temporary
 	"http://localhost:4321",
 }
 
@@ -27,6 +28,7 @@ func NewRouter(h *handlers.Handlers, cfg *config.Config, sessionStore store.Sess
 
 	r := chi.NewRouter()
 	r.Use(metrics.Middleware)
+	r.Use(chimw.RequestID)
 	r.Use(chimw.Logger)
 	r.Use(chimw.Recoverer)
 

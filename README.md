@@ -271,7 +271,7 @@ Synchronous TMDB calls are capped per request to avoid N+1 problems. When a cred
 
 ## Catalog Seed
 
-The catalog tables (`movies`, `series`, `seasons`, `episodes`, `collections`, `people`) hold TMDB data in Postgres: an `id` set from the provider's id on insert, the provider's id as `source_id`, a `slug` generated from id and title (`155-the-dark-knight`; routes resolve it by the leading id), typed columns for what is filtered, sorted, or joined on, and the pruned TMDB document as `payload`. `cmd/seed` fills them from a laptop, never from Railway (only the api and sync binaries deploy).
+The catalog tables (`movies`, `series`, `seasons`, `episodes`, `collections`, `people`) hold TMDB data in Postgres: an `id` set from the provider's id on insert, the provider's id as `source_id`, a `slug` generated from id and title (`155-the-dark-knight`; routes resolve it by the leading id), typed columns for what is filtered, sorted, or joined on, and the pruned TMDB document as `payload`. `cmd/seed` fills them and is run by hand; only the api and sync binaries deploy.
 
 ```sh
 make seed
